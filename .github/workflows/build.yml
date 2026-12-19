@@ -1,0 +1,197 @@
+name: Build OpenWrt for SBC2D06 (SSD201)
+
+# =============================================================================
+# 为触觉智能 IDO-SBC2D06 (SigmaStar SSD201) 编译 OpenWrt 固件
+#
+# 使用方法（零基础）：
+#   1. 在 GitHub 建一个空的 public 仓库（不要勾选任何初始化文件）
+#   2. 在该仓库新建 .github/workflows/build.yml，把本文件内容全部粘进去
+#   3. 仓库 Actions 页 → 左侧选本 workflow → Run workflow
+#   4. 跑完在运行页面底部 Artifacts 下载 zip
+#
+# 本 workflow 自己 git clone 官方源码，不依赖当前仓库里有任何源码文件，
+# 所以不需要 fork，也不需要懂 fork。
+#
+# 为什么用 container: ubuntu:20.04 ？
+#   1) 源码基于 OpenWrt 18.06，官方只在 Ubuntu 16.04/18.04/20.04 验证过；
+#      22.04 的 gcc 11 编译 host 工具会因 -Werror 报错。
+#   2) GitHub 已下架 ubuntu-20.04 runner，只能跑在 22.04 runner 的容器里。
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      nand:
+        description: 'SPI NAND 型号（SBC2D06 板上是 FORESEE FS35ND02G）'
+        required: true
+        default: 'FS35ND02G'
+        type: choice
+        options:
+          - FS35ND02G   # 256MB / 2Gbit，SBC2D06 默认
+          - FS35ND01G   # 128MB / 1Gbit
+          - FS35ND04G   # 512MB / 4Gbit
+          - WINBOND     # Winbond W25N 系列
+          - FORESEE     # 江波龙
+      profile:
+        description: '机型 profile（SSD201 用 WT2015）'
+        required: true
+        default: 'WT2015'
+        type: choice
+        options:
+          - WT2015   # SSD201 + 64MB + 双网口
+          - WT2011   # SSD201 + 64MB + 1024x600 屏
+          - WT2020   # SSD202 + 128MB + 720x720 屏
+          - WT2022   # SSD202 + 128MB + 1024x600 屏
+      proxy:
+        description: '是否内置 LuCI 网页界面 + shadowsocks-libev'
+        required: true
+        default: 'yes'
+        type: choice
+        options:
+          - yes
+          - no
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: ubuntu:20.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 容器基础工具
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl xz-utils
+          git config --global --add safe.directory '*'
+
+      - name: 拉取官方源码
+        run: |
+          git clone --depth 1 \
+            https://github.com/wireless-tag-com/openwrt-ssd20x.git src
+          cd src
+          echo "commit: $(git log -1 --format='%h %ad %s' --date=short)"
+          ls
+
+      - name: 安装编译依赖
+        run: |
+          apt-get install -y --no-install-recommends \
+            build-essential subversion libncurses5-dev zlib1g-dev gawk flex \
+            quilt libssl-dev xsltproc libxml-parser-perl unzip python3 \
+            python3-distutils rsync wget bc file cpio time gettext bzip2 \
+            perl patch autoconf automake libtool pkg-config
+
+      - name: 安装 ARM gcc 8.2 外部工具链
+        run: |
+          TC=gcc-arm-8.2-2018.08-x86_64-arm-linux-gnueabihf
+          curl -fL --retry 3 --connect-timeout 30 \
+            -o /tmp/tc.tar.xz \
+            "https://developer.arm.com/-/media/Files/downloads/gnu-a/8.2-2018.08/${TC}.tar.xz"
+          mkdir -p /opt
+          tar -xJf /tmp/tc.tar.xz -C /opt
+          /opt/${TC}/bin/arm-linux-gnueabihf-gcc --version | head -1
+
+      - name: 缓存已下载的源码包（加速二次编译）
+        uses: actions/cache@v4
+        with:
+          path: src/18.06/dl
+          key: openwrt-dl-${{ inputs.profile }}-${{ inputs.proxy }}
+          restore-keys: openwrt-dl-
+
+      - name: 更新 feeds 并生成配置
+        run: |
+          cd src/18.06
+          for i in 1 2 3; do
+            if ./scripts/feeds update -a && ./scripts/feeds install -a -f; then
+              echo "feeds OK (第 $i 次)"
+              break
+            fi
+            echo "::warning::feeds 第 $i 次失败，重试"
+            [ "$i" = "3" ] && { echo "::error::feeds 连续 3 次失败"; exit 1; }
+            sleep 5
+          done
+
+          make ${{ inputs.profile }}_wt
+
+          if [ "${{ inputs.proxy }}" = "yes" ]; then
+            echo "追加 LuCI + shadowsocks-libev"
+            sed -i '/^CONFIG_PACKAGE_dnsmasq=y$/d' .config
+            cat >> .config <<'PKGEOF'
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_shadowsocks-libev-ss-redir=y
+          CONFIG_PACKAGE_shadowsocks-libev-ss-local=y
+          CONFIG_PACKAGE_shadowsocks-libev-ss-rules=y
+          CONFIG_PACKAGE_luci-app-shadowsocks-libev=y
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          PKGEOF
+          else
+            echo "跳过 LuCI 与代理（proxy=no）"
+          fi
+
+          make defconfig
+          echo "--- 配置校验 ---"
+          grep -E "CONFIG_TARGET_sstar_ssd20x_${{ inputs.profile }}=y" .config || \
+            { echo "::error::profile 未生效"; exit 1; }
+
+          if [ "${{ inputs.proxy }}" = "yes" ]; then
+            for p in luci shadowsocks-libev-ss-redir shadowsocks-libev-ss-rules \
+                     luci-app-shadowsocks-libev dnsmasq-full; do
+              grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || \
+                { echo "::error::软件包 $p 未启用"; exit 1; }
+            done
+            echo "OK: LuCI + shadowsocks-libev 已写入配置"
+          fi
+
+      - name: 编译
+        run: |
+          cd src/18.06
+          make -j"$(nproc)" V=s
+
+      - name: 打包整片 NAND 镜像
+        run: |
+          cd src/18.06
+          OUT=bin/targets/sstar/ssd20x
+          [ -d "$OUT" ] || OUT=bin/target/sstar/ssd20x
+          PACK=../sigmastar/tools/SpinandPackBinTool-openwrt
+
+          UBOOT=$(find "$OUT" -maxdepth 1 -name "*${{ inputs.profile }}*uboot*.bin" | head -1)
+          ROOT=$(find "$OUT" -name "*root-ubi.img" | head -1)
+          echo "uboot = ${UBOOT:-<none>}"
+          echo "root  = ${ROOT:-<none>}"
+
+          if [ -n "$UBOOT" ] && [ -n "$ROOT" ]; then
+            cp -f "$UBOOT" "$PACK/images/uboot_s.bin"
+            cp -f "$ROOT"  "$PACK/images/root.ubi"
+            cd "$PACK"
+            chmod +x SstarMakeBin
+            sh build.sh "${{ inputs.nand }}" "${{ inputs.profile }}"
+            cp -f nand.bin "$GITHUB_WORKSPACE/src/18.06/$OUT/${{ inputs.profile }}-nand-${{ inputs.nand }}.bin"
+            echo "整片镜像已生成"
+          else
+            echo "::warning::未找到 uboot 或 root-ubi 产物，跳过整片打包（sysupgrade 包仍可用）"
+          fi
+
+      - name: 列出产物
+        run: |
+          cd src/18.06
+          OUT=bin/targets/sstar/ssd20x
+          [ -d "$OUT" ] || OUT=bin/target/sstar/ssd20x
+          echo "=== $OUT ==="
+          ls -lh "$OUT" 2>/dev/null | grep -vE '^total|\.ipk$' || true
+          echo "=== $OUT/${{ inputs.profile }} ==="
+          ls -lh "$OUT/${{ inputs.profile }}" 2>/dev/null || true
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-ssd201-${{ inputs.profile }}
+          path: |
+            src/18.06/bin/targets/sstar/ssd20x/*.bin
+            src/18.06/bin/targets/sstar/ssd20x/*.img
+            src/18.06/bin/targets/sstar/ssd20x/*.xz
+            src/18.06/bin/targets/sstar/ssd20x/**/*.bin
+            src/18.06/bin/targets/sstar/ssd20x/**/*.img
+            src/18.06/bin/targets/sstar/ssd20x/**/*.xz
+          if-no-files-found: error
+          retention-days: 30

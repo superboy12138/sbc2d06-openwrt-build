@@ -58,11 +58,47 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: 容器基础工具
+      - name: 容器基础工具（换 Azure 内网源 + 超时保护）
         run: |
-          apt-get update
-          apt-get install -y git ca-certificates curl xz-utils
+          # 关键修复：container 里默认走公网 archive.ubuntu.com，在 GitHub 的 Azure 机房里
+          # 经常卡到几小时甚至无限重试——前两次运行就是卡死在这一步，编译一步都没开始。
+          # 换成 Azure 内网镜像，并给 apt 加超时，宁可快速失败也不要挂 6 小时。
+          cp /etc/apt/sources.list /tmp/sources.list.bak
+          sed -i 's|archive\.ubuntu\.com|azure.archive.ubuntu.com|g; s|security\.ubuntu\.com|azure.archive.ubuntu.com|g' /etc/apt/sources.list
+          echo "--- 当前 apt 源 ---"
+          grep -E '^deb ' /etc/apt/sources.list | head -4
+
+          # 用 bash 内建 /dev/tcp 测端口（此时镜像里还没有 curl，不能依赖它）
+          echo "--- 源连通性测试（10 秒超时，失败不阻塞）---"
+          for h in azure.archive.ubuntu.com archive.ubuntu.com; do
+            if timeout 10 bash -c "cat < /dev/null > /dev/tcp/$h/80" 2>/dev/null; then
+              echo "  $h:80 可达"
+            else
+              echo "  $h:80 不可达或超时"
+            fi
+          done
+
+          # 关键：tzdata 安装时会弹交互式时区菜单，CI 里没有终端可输入，会一直挂着直到 job 超时。
+          # DEBIAN_FRONTEND=noninteractive 让它不再提问，TZ + dpkg 选项是双重保险。
+          export DEBIAN_FRONTEND=noninteractive
+          export TZ=Etc/UTC
+          APT_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+                    -o Acquire::Retries=2 -o Acquire::ForceIPv4=true \
+                    -o Dpkg::Options::=--force-confdef \
+                    -o Dpkg::Options::=--force-confold)
+
+          echo "[$(date -u +%H:%M:%S)] apt-get update 开始"
+          if ! apt-get update "${APT_OPTS[@]}"; then
+            echo "::warning::Azure 内网源不可用，回退官方源"
+            cp /tmp/sources.list.bak /etc/apt/sources.list
+            apt-get update "${APT_OPTS[@]}"
+          fi
+
+          echo "[$(date -u +%H:%M:%S)] 安装基础工具"
+          apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
+            git ca-certificates curl xz-utils
           git config --global --add safe.directory '*'
+          echo "[$(date -u +%H:%M:%S)] 基础工具完成"
 
       - name: 拉取官方源码
         run: |
@@ -74,11 +110,19 @@ jobs:
 
       - name: 安装编译依赖
         run: |
-          apt-get install -y --no-install-recommends \
+          export DEBIAN_FRONTEND=noninteractive
+          export TZ=Etc/UTC
+          APT_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+                    -o Acquire::Retries=2 -o Acquire::ForceIPv4=true \
+                    -o Dpkg::Options::=--force-confdef \
+                    -o Dpkg::Options::=--force-confold)
+          echo "[$(date -u +%H:%M:%S)] 安装编译依赖开始"
+          apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
             build-essential subversion libncurses5-dev zlib1g-dev gawk flex \
             quilt libssl-dev xsltproc libxml-parser-perl unzip python3 \
             python3-distutils rsync wget bc file cpio time gettext bzip2 \
             perl patch autoconf automake libtool pkg-config
+          echo "[$(date -u +%H:%M:%S)] 编译依赖完成"
 
       - name: 安装 ARM gcc 8.2 外部工具链
         run: |
@@ -181,9 +225,15 @@ jobs:
           echo "--- 预下载所有源码包（并行，比编译过程中串行下载快很多）---"
           make download -j8 || echo "::warning::部分源码包下载失败，编译时会重试"
           echo "--- 开始编译 ---"
-          # 固定 -j2：GitHub 免费 runner 只有 2 核，nproc 在容器里可能返回宿主机核数，
-          # 开太大反而因内存不足反复 swap，这是上次 6 小时超时的主要原因
-          make -j2
+          # 公开仓库的 GitHub 托管 runner 是 4 vCPU / 16GB（私有仓库才是 2 核 / 8GB）。
+          # 这个仓库是 Public，所以用满 4 核；内存 16GB 完全够，不会因为并行过多而 swap。
+          JOBS=$(nproc)
+          # 注意：GitHub 的 run 是 bash -e，不能用 [ cond ] && cmd 的写法，条件为假会直接退出
+          if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
+          if [ "$JOBS" -lt 1 ]; then JOBS=1; fi
+          echo "[$(date -u +%H:%M:%S)] make -j${JOBS} 开始"
+          make -j"${JOBS}"
+          echo "[$(date -u +%H:%M:%S)] 编译完成"
 
       - name: 打包整片 NAND 镜像
         run: |

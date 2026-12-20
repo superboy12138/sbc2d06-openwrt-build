@@ -48,8 +48,8 @@ on:
         default: 'yes'
         type: choice
         options:
-          - yes
-          - no
+          - 'yes'
+          - 'no'
 
 jobs:
   build:
@@ -100,6 +100,13 @@ jobs:
       - name: 更新 feeds 并生成配置
         run: |
           cd src/18.06
+          # GitHub 的 YAML 解析器会把未加引号的 yes/no 当成布尔，下拉框会显示成 true/false。
+          # 这里统一归一化，无论传进来是 yes / true / enable，都当成"要代理"。
+          case "${{ inputs.proxy }}" in
+            yes|YES|Yes|true|True|TRUE|enable|on|1) USE_PROXY=1 ;;
+            *) USE_PROXY=0 ;;
+          esac
+          echo "proxy 原始值 = [${{ inputs.proxy }}] → USE_PROXY=$USE_PROXY"
           for i in 1 2 3; do
             if ./scripts/feeds update -a && ./scripts/feeds install -a -f; then
               echo "feeds OK (第 $i 次)"
@@ -112,7 +119,7 @@ jobs:
 
           make ${{ inputs.profile }}_wt
 
-          if [ "${{ inputs.proxy }}" = "yes" ]; then
+          if [ "$USE_PROXY" = "1" ]; then
             echo "追加 LuCI + shadowsocks-libev（用精确包名，不用 luci 元包）"
             sed -i '/^CONFIG_PACKAGE_dnsmasq=y$/d' .config
             cat >> .config <<'PKGEOF'
@@ -138,7 +145,7 @@ jobs:
           make defconfig
 
           # 裁剪非中文语言包：luci-i18n-* 有几十个，每个都要单独编译，能省 30+ 分钟
-          if [ "${{ inputs.proxy }}" = "yes" ]; then
+          if [ "$USE_PROXY" = "1" ]; then
             grep -oE '^CONFIG_PACKAGE_luci-i18n-[^=]+=y' .config \
               | sed 's/^CONFIG_PACKAGE_//; s/=y$//' > /tmp/i18n.txt || true
             while read -r pkg; do
@@ -155,7 +162,7 @@ jobs:
           grep -E "CONFIG_TARGET_sstar_ssd20x_${{ inputs.profile }}=y" .config || \
             { echo "::error::profile 未生效"; exit 1; }
 
-          if [ "${{ inputs.proxy }}" = "yes" ]; then
+          if [ "$USE_PROXY" = "1" ]; then
             for p in luci-base luci-mod-admin-full shadowsocks-libev-ss-redir \
                      shadowsocks-libev-ss-rules luci-app-shadowsocks-libev dnsmasq-full; do
               grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || \

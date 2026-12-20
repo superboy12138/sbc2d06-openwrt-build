@@ -119,8 +119,22 @@ jobs:
           apt-get install -y --no-install-recommends $APT_OPTS \
             build-essential subversion libncurses5-dev zlib1g-dev gawk flex \
             quilt libssl-dev xsltproc libxml-parser-perl unzip python3 \
-            python3-distutils rsync wget bc file cpio time gettext bzip2 \
+            python3-distutils python2 rsync wget bc file cpio time gettext bzip2 \
             perl patch autoconf automake libtool pkg-config
+
+          # OpenWrt 18.06 的 prereq-build.mk 硬性要求 Python 2.x：
+          #   Checking 'python'... failed.  →  Build dependency: Please install Python 2.x
+          # Ubuntu 20.04 默认只有 python3，所以装 python2 并把 python 指向它。
+          if [ -x /usr/bin/python2 ]; then
+            ln -sf /usr/bin/python2 /usr/bin/python
+          elif [ -x /usr/bin/python2.7 ]; then
+            ln -sf /usr/bin/python2.7 /usr/bin/python
+          else
+            echo "::error::python2 安装失败，找不到 /usr/bin/python2"
+            exit 1
+          fi
+          echo "python 指向: $(readlink -f /usr/bin/python)"
+          python --version 2>&1 | head -1
           echo "[$(date -u +%H:%M:%S)] 编译依赖完成"
 
       - name: 安装 ARM gcc 8.2 外部工具链
@@ -217,8 +231,14 @@ jobs:
           if [ "$USE_PROXY" = "1" ]; then
             for p in luci-base luci-mod-admin-full shadowsocks-libev-ss-redir \
                      shadowsocks-libev-ss-rules luci-app-shadowsocks-libev dnsmasq-full; do
-              grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || \
-                { echo "::error::软件包 $p 未启用"; exit 1; }
+              if ! grep -qE "^CONFIG_PACKAGE_${p}=y$" .config; then
+                echo "::error::软件包 $p 未启用"
+                echo "--- .config 中与 ${p} 相关的行 ---"
+                grep -i "${p}" .config | head -8 || true
+                echo "--- feeds 里是否存在同名包 ---"
+                find package feeds -maxdepth 3 -type d -name "${p}" 2>/dev/null | head -3 || true
+                exit 1
+              fi
             done
             echo "OK: LuCI + shadowsocks-libev 已写入配置"
           fi

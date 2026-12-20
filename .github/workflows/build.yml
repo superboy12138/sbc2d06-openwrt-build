@@ -12,10 +12,12 @@ name: Build OpenWrt for SBC2D06 (SSD201)
 # 本 workflow 自己 git clone 官方源码，不依赖当前仓库里有任何源码文件，
 # 所以不需要 fork，也不需要懂 fork。
 #
-# 为什么用 container: ubuntu:20.04 ？
-#   1) 源码基于 OpenWrt 18.06，官方只在 Ubuntu 16.04/18.04/20.04 验证过；
-#      22.04 的 gcc 11 编译 host 工具会因 -Werror 报错。
-#   2) GitHub 已下架 ubuntu-20.04 runner，只能跑在 22.04 runner 的容器里。
+# 为什么用 container: ubuntu:18.04 ？
+#   1) 源码基于 OpenWrt 18.06，官方推荐 Ubuntu 18.04，gcc 7.5 与之同代。
+#      20.04 的 gcc 9 编 host tools 会失败（tools/flock、tools/xz 等），
+#      22.04 的 gcc 11 更严格，同样过不去。
+#   2) 18.04 自带 python2.7（python 命令就是 python2），18.06 的 prereq 检查天然满足。
+#   3) GitHub 已下架 ubuntu-18.04 runner，只能跑在 22.04 runner 的容器里。
 # =============================================================================
 
 on:
@@ -54,7 +56,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    container: ubuntu:20.04
+    container: ubuntu:18.04
     timeout-minutes: 360
     # 重要：有 container 时 GitHub 默认用 sh(dash) 执行 run，不支持 bash 数组等语法。
     # 这里显式指定 bash，避免 "Syntax error: ( unexpected"。
@@ -117,9 +119,10 @@ jobs:
           APT_OPTS="-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
           echo "[$(date -u +%H:%M:%S)] 安装编译依赖开始"
           apt-get install -y --no-install-recommends $APT_OPTS \
-            build-essential subversion libncurses5-dev zlib1g-dev gawk flex \
-            quilt libssl-dev xsltproc libxml-parser-perl unzip python3 \
-            python3-distutils python2 rsync wget bc file cpio time gettext bzip2 \
+            build-essential ccache subversion libncurses5-dev libncursesw5-dev \
+            zlib1g-dev gawk flex quilt libssl-dev xsltproc libxml-parser-perl \
+            unzip python python2.7-dev python3 python3-distutils python3-setuptools \
+            rsync wget bc file cpio time gettext bzip2 swig libelf-dev \
             perl patch autoconf automake libtool pkg-config
 
           # OpenWrt 18.06 的 prereq-build.mk 硬性要求 Python 2.x：
@@ -252,16 +255,39 @@ jobs:
           echo "CPU: $(nproc) 核 / 内存: $(free -m | awk '/Mem:/{print $2}') MB / 磁盘: $(df -h . | awk 'NR==2{print $4}') 可用"
           echo "--- 预下载所有源码包（并行，比编译过程中串行下载快很多）---"
           make download -j8 || echo "::warning::部分源码包下载失败，编译时会重试"
-          echo "--- 开始编译 ---"
           # 公开仓库的 GitHub 托管 runner 是 4 vCPU / 16GB（私有仓库才是 2 核 / 8GB）。
           # 这个仓库是 Public，所以用满 4 核；内存 16GB 完全够，不会因为并行过多而 swap。
           JOBS=$(nproc)
           # 注意：GitHub 的 run 是 bash -e，不能用 [ cond ] && cmd 的写法，条件为假会直接退出
           if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
           if [ "$JOBS" -lt 1 ]; then JOBS=1; fi
-          echo "[$(date -u +%H:%M:%S)] make -j${JOBS} 开始"
-          make -j"${JOBS}"
-          echo "[$(date -u +%H:%M:%S)] 编译完成"
+
+          # ---------------------------------------------------------------------
+          # 阶段一：先单独编 host tools
+          # 上一版把 tools 和主体混在一起 make -j4，tools 编译失败时错误被并行输出淹掉，
+          # 日志里只有 "build failed"，看不到真正原因。这里拆出来单独编，
+          # 失败就自动用 -j1 V=s 重跑一次，把真正的报错打出来。
+          # ---------------------------------------------------------------------
+          echo "[$(date -u +%H:%M:%S)] 阶段一：编译 host tools"
+          if make tools/install -j"${JOBS}"; then
+            echo "[$(date -u +%H:%M:%S)] host tools 完成"
+          else
+            echo "::error::host tools 编译失败，下面用 -j1 V=s 重跑以定位具体错误"
+            make tools/install -j1 V=s 2>&1 | tail -250 || true
+            exit 1
+          fi
+
+          # ---------------------------------------------------------------------
+          # 阶段二：主体编译（kernel + package + image）
+          # ---------------------------------------------------------------------
+          echo "[$(date -u +%H:%M:%S)] 阶段二：make -j${JOBS} 开始"
+          if make -j"${JOBS}"; then
+            echo "[$(date -u +%H:%M:%S)] 编译完成"
+          else
+            echo "::error::主体编译失败，下面用 -j1 V=s 重跑以定位具体错误"
+            make -j1 V=s 2>&1 | tail -250 || true
+            exit 1
+          fi
 
       - name: 打包整片 NAND 镜像
         run: |

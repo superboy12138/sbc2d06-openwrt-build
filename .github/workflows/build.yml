@@ -113,15 +113,21 @@ jobs:
           make ${{ inputs.profile }}_wt
 
           if [ "${{ inputs.proxy }}" = "yes" ]; then
-            echo "追加 LuCI + shadowsocks-libev"
+            echo "追加 LuCI + shadowsocks-libev（用精确包名，不用 luci 元包）"
             sed -i '/^CONFIG_PACKAGE_dnsmasq=y$/d' .config
             cat >> .config <<'PKGEOF'
-          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-opkg=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_uhttpd=y
           CONFIG_PACKAGE_shadowsocks-libev-ss-redir=y
           CONFIG_PACKAGE_shadowsocks-libev-ss-local=y
           CONFIG_PACKAGE_shadowsocks-libev-ss-rules=y
           CONFIG_PACKAGE_luci-app-shadowsocks-libev=y
+          CONFIG_PACKAGE_luci-i18n-shadowsocks-libev-zh-cn=y
           # CONFIG_PACKAGE_dnsmasq is not set
           CONFIG_PACKAGE_dnsmasq-full=y
           PKGEOF
@@ -130,23 +136,47 @@ jobs:
           fi
 
           make defconfig
+
+          # 裁剪非中文语言包：luci-i18n-* 有几十个，每个都要单独编译，能省 30+ 分钟
+          if [ "${{ inputs.proxy }}" = "yes" ]; then
+            grep -oE '^CONFIG_PACKAGE_luci-i18n-[^=]+=y' .config \
+              | sed 's/^CONFIG_PACKAGE_//; s/=y$//' > /tmp/i18n.txt || true
+            while read -r pkg; do
+              case "$pkg" in
+                *-zh-cn|*-zh-tw|*-en) ;;
+                *) sed -i "s/^CONFIG_PACKAGE_${pkg}=y\$/# CONFIG_PACKAGE_${pkg} is not set/" .config ;;
+              esac
+            done < /tmp/i18n.txt
+            echo "保留的语言包：$(grep -cE '^CONFIG_PACKAGE_luci-i18n-.*=y' .config || true) 个"
+            make defconfig
+          fi
+
           echo "--- 配置校验 ---"
           grep -E "CONFIG_TARGET_sstar_ssd20x_${{ inputs.profile }}=y" .config || \
             { echo "::error::profile 未生效"; exit 1; }
 
           if [ "${{ inputs.proxy }}" = "yes" ]; then
-            for p in luci shadowsocks-libev-ss-redir shadowsocks-libev-ss-rules \
-                     luci-app-shadowsocks-libev dnsmasq-full; do
+            for p in luci-base luci-mod-admin-full shadowsocks-libev-ss-redir \
+                     shadowsocks-libev-ss-rules luci-app-shadowsocks-libev dnsmasq-full; do
               grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || \
                 { echo "::error::软件包 $p 未启用"; exit 1; }
             done
             echo "OK: LuCI + shadowsocks-libev 已写入配置"
           fi
 
+          echo "--- 将要编译的软件包数量 ---"
+          grep -cE '^CONFIG_PACKAGE_[^=]+=y$' .config || true
+
       - name: 编译
         run: |
           cd src/18.06
-          make -j"$(nproc)" V=s
+          echo "CPU: $(nproc) 核 / 内存: $(free -m | awk '/Mem:/{print $2}') MB / 磁盘: $(df -h . | awk 'NR==2{print $4}') 可用"
+          echo "--- 预下载所有源码包（并行，比编译过程中串行下载快很多）---"
+          make download -j8 || echo "::warning::部分源码包下载失败，编译时会重试"
+          echo "--- 开始编译 ---"
+          # 固定 -j2：GitHub 免费 runner 只有 2 核，nproc 在容器里可能返回宿主机核数，
+          # 开太大反而因内存不足反复 swap，这是上次 6 小时超时的主要原因
+          make -j2
 
       - name: 打包整片 NAND 镜像
         run: |

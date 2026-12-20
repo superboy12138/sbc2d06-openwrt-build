@@ -56,6 +56,11 @@ jobs:
     runs-on: ubuntu-22.04
     container: ubuntu:20.04
     timeout-minutes: 360
+    # 重要：有 container 时 GitHub 默认用 sh(dash) 执行 run，不支持 bash 数组等语法。
+    # 这里显式指定 bash，避免 "Syntax error: ( unexpected"。
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: 容器基础工具（换 Azure 内网源 + 超时保护）
@@ -66,7 +71,7 @@ jobs:
           cp /etc/apt/sources.list /tmp/sources.list.bak
           sed -i 's|archive\.ubuntu\.com|azure.archive.ubuntu.com|g; s|security\.ubuntu\.com|azure.archive.ubuntu.com|g' /etc/apt/sources.list
           echo "--- 当前 apt 源 ---"
-          grep -E '^deb ' /etc/apt/sources.list | head -4
+          grep -E '^deb ' /etc/apt/sources.list | head -4 || true
 
           # 用 bash 内建 /dev/tcp 测端口（此时镜像里还没有 curl，不能依赖它）
           echo "--- 源连通性测试（10 秒超时，失败不阻塞）---"
@@ -82,20 +87,17 @@ jobs:
           # DEBIAN_FRONTEND=noninteractive 让它不再提问，TZ + dpkg 选项是双重保险。
           export DEBIAN_FRONTEND=noninteractive
           export TZ=Etc/UTC
-          APT_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
-                    -o Acquire::Retries=2 -o Acquire::ForceIPv4=true \
-                    -o Dpkg::Options::=--force-confdef \
-                    -o Dpkg::Options::=--force-confold)
+          APT_OPTS="-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 
           echo "[$(date -u +%H:%M:%S)] apt-get update 开始"
-          if ! apt-get update "${APT_OPTS[@]}"; then
+          if ! apt-get update $APT_OPTS; then
             echo "::warning::Azure 内网源不可用，回退官方源"
             cp /tmp/sources.list.bak /etc/apt/sources.list
-            apt-get update "${APT_OPTS[@]}"
+            apt-get update $APT_OPTS
           fi
 
           echo "[$(date -u +%H:%M:%S)] 安装基础工具"
-          apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
+          apt-get install -y --no-install-recommends $APT_OPTS \
             git ca-certificates curl xz-utils
           git config --global --add safe.directory '*'
           echo "[$(date -u +%H:%M:%S)] 基础工具完成"
@@ -112,12 +114,9 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           export TZ=Etc/UTC
-          APT_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
-                    -o Acquire::Retries=2 -o Acquire::ForceIPv4=true \
-                    -o Dpkg::Options::=--force-confdef \
-                    -o Dpkg::Options::=--force-confold)
+          APT_OPTS="-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
           echo "[$(date -u +%H:%M:%S)] 安装编译依赖开始"
-          apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
+          apt-get install -y --no-install-recommends $APT_OPTS \
             build-essential subversion libncurses5-dev zlib1g-dev gawk flex \
             quilt libssl-dev xsltproc libxml-parser-perl unzip python3 \
             python3-distutils rsync wget bc file cpio time gettext bzip2 \
@@ -132,7 +131,13 @@ jobs:
             "https://developer.arm.com/-/media/Files/downloads/gnu-a/8.2-2018.08/${TC}.tar.xz"
           mkdir -p /opt
           tar -xJf /tmp/tc.tar.xz -C /opt
+          if [ ! -x "/opt/${TC}/bin/arm-linux-gnueabihf-gcc" ]; then
+            echo "::error::工具链解压失败，找不到 /opt/${TC}/bin/arm-linux-gnueabihf-gcc"
+            ls -l /opt || true
+            exit 1
+          fi
           /opt/${TC}/bin/arm-linux-gnueabihf-gcc --version | head -1
+          echo "[$(date -u +%H:%M:%S)] 工具链就绪"
 
       - name: 缓存已下载的源码包（加速二次编译）
         uses: actions/cache@v4
@@ -157,7 +162,10 @@ jobs:
               break
             fi
             echo "::warning::feeds 第 $i 次失败，重试"
-            [ "$i" = "3" ] && { echo "::error::feeds 连续 3 次失败"; exit 1; }
+            if [ "$i" = "3" ]; then
+              echo "::error::feeds 连续 3 次失败"
+              exit 1
+            fi
             sleep 5
           done
 

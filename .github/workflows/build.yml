@@ -60,6 +60,13 @@ jobs:
     runs-on: ubuntu-22.04
     container: ubuntu:20.04
     timeout-minutes: 360
+    # 关键：GitHub 的 container 里默认以 root 身份运行。
+    # tools/tar 等包的 configure 是 autoconf 生成的，里面有一条硬性保护：
+    #   configure: error: you should not run configure as root
+    # FORCE_UNSAFE_CONFIGURE=1 是 autoconf 官方提供的开关，用来关掉这个检查。
+    # 放在 job 级 env，所有 step（含 make 子进程）都能继承到。
+    env:
+      FORCE_UNSAFE_CONFIGURE: 1
     # 重要：有 container 时 GitHub 默认用 sh(dash) 执行 run，不支持 bash 数组等语法。
     # 这里显式指定 bash，避免 "Syntax error: ( unexpected"。
     defaults:
@@ -270,6 +277,10 @@ jobs:
       - name: 编译
         run: |
           cd src/18.06
+          # container 里是 root，autoconf 生成的 configure 会拒绝在 root 下运行，
+          # 必须靠这个变量绕过（job 级 env 已设置，这里再显式导出一次做双保险）。
+          export FORCE_UNSAFE_CONFIGURE=1
+          echo "FORCE_UNSAFE_CONFIGURE=${FORCE_UNSAFE_CONFIGURE} | 当前用户: $(id -un)"
           echo "CPU: $(nproc) 核 / 内存: $(free -m | awk '/Mem:/{print $2}') MB / 磁盘: $(df -h . | awk 'NR==2{print $4}') 可用"
           echo "--- 预下载所有源码包（并行，比编译过程中串行下载快很多）---"
           make download -j8 || echo "::warning::部分源码包下载失败，编译时会重试"
